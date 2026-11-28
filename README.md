@@ -69,9 +69,11 @@ panel is drawn flat, without a drop shadow.
 
 ## Wallpaper note
 
-JTLab paints the desktop itself and has no live wallpaper socket command.
-"Set as wallpaper" copies the image into `~/Wallpapers`, writes JTLab's
-`~/.cache/wallpaper-browser/current.txt` state file, then asks JTLab to quit
-and restarts it so the new image is painted immediately and the wallpaper
-accent is re-derived. If JTLab is not running, the state file is picked up on
-its next start.
+JTLab paints the desktop itself. "Set as wallpaper" keeps a private copy under
+`~/.cache/Wallpapers/jtimv`, writes JTLab's
+`~/.cache/wallpaper-browser/current.txt` state file, then sends JTLab a live
+`wallpaper <path>` control command so the new image is painted immediately and
+the wallpaper accent is re-derived. Keeping the copy in the cache means an
+image on another drive still works after that drive is unplugged; keeping it
+out of `~/Wallpapers` means it is not added to the picker grid. If JTLab is not
+running, the state file is picked up on its next start.

@@ -1097,21 +1097,6 @@ static void spawn_detached(char *const argv[])
     _exit(127);
 }
 
-static void spawn_delayed_jtlab(void)
-{
-    /* JTLab has no live "wallpaper" socket command: give it a moment to
-     * exit, then start it again so wlp_load_wallpaper() picks up the new
-     * image, repaints every output and re-derives the wallpaper accent. */
-    pid_t pid = fork();
-    if (pid != 0) return;
-    setsid();
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 400000000L };
-    nanosleep(&ts, NULL);
-    char *av[] = { (char *)"jtlab", NULL };
-    spawn_detached(av);
-    _exit(0);
-}
-
 static int ctl_send(const char *app, const char *msg)
 {
     const char *rt = getenv("XDG_RUNTIME_DIR");
@@ -1145,21 +1130,19 @@ static void set_wallpaper(const char *path)
     const char *home = getenv("HOME");
     if (!home || !*home) return;
 
-    /* Keep the image in JTLab's picker directory too, so it stays there
-     * after the session restarts and shows up in the wallpaper browser. */
+    /* Keep a private copy in the cache so a wallpaper on another drive stays
+     * available when that drive is unplugged. This is deliberately outside
+     * ~/Wallpapers, so it does not get added to JTLab's picker grid. */
+    char cache_dir[PATH_MAX];
+    snprintf(cache_dir, sizeof cache_dir, "%s/.cache/Wallpapers/jtimv", home);
+    mkdir_p(cache_dir);
+
+    const char *base = strrchr(abs, '/');
+    base = base ? base + 1 : abs;
     char saved[PATH_MAX];
-    snprintf(saved, sizeof saved, "%s/Wallpapers/%s", home,
-             strrchr(abs, '/') ? strrchr(abs, '/') + 1 : abs);
-    if (strcmp(abs, saved)) {
-        char *slash = strrchr(saved, '/');
-        if (slash) {
-            *slash = '\0';
-            mkdir_p(saved);
-            *slash = '/';
-        }
-        if (copy_file(abs, saved) != 0)
-            snprintf(saved, sizeof saved, "%s", abs);
-    }
+    snprintf(saved, sizeof saved, "%s/%s", cache_dir, base);
+    if (strcmp(abs, saved) && copy_file(abs, saved) != 0)
+        snprintf(saved, sizeof saved, "%s", abs);
 
     char state_dir[PATH_MAX], state_file[PATH_MAX], tmp[PATH_MAX];
     snprintf(state_dir, sizeof state_dir, "%s/.cache/wallpaper-browser", home);
@@ -1177,10 +1160,14 @@ static void set_wallpaper(const char *path)
                        (char *)saved, NULL };
     spawn_detached(notify);
 
-    /* Reload the bar so the change is visible immediately. If JTLab is not
-     * running, the state file above is picked up on its next start. */
-    if (ctl_send("jtlab", "quit\n") == 0)
-        spawn_delayed_jtlab();
+    /* Push the change into the running bar with the same "wallpaper"
+     * command jtlabctl -w sends, so the bar repaints and re-derives its
+     * accent without restarting. The state file above remains the fallback
+     * when JTLab is not running yet. */
+    char msg[PATH_MAX + 16];
+    snprintf(msg, sizeof msg, "wallpaper %s\n", saved);
+    if (ctl_send("jtlab", msg) != 0)
+        fprintf(stderr, "jtimv: jtlab is not running; wallpaper saved for next start\n");
 }
 
 /* ------------------------------------------------------------------ */
