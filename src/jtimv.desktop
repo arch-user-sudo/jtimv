@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=JT Image Viewer
+GenericName=Image Viewer
+Comment=View images in a small Wayland window
+Exec=jtimv %f
+Icon=jtimv
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/gif;image/bmp;image/webp;image/tiff;image/avif;image/x-pnm;image/x-portable-pixmap;
+StartupWMClass=jtimv

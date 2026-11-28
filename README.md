@@ -1,0 +1,77 @@
+# jtimv
+
+A small Wayland image viewer in the JT Files style (same palette, accent
+derivation, rainbow mode and classic right-click menu). No GTK/Qt/X11:
+Wayland + xdg-shell + Cairo/Pango. PNGs are decoded directly into Cairo so
+their stored colours are shown untouched; other formats use ffmpeg.
+
+## Build / install
+
+```sh
+make
+sudo make install
+```
+
+Installs `/usr/local/bin/jtimv`, the `jtimv.desktop` entry and hicolor icons
+(scalable SVG + 256x256 PNG). Set it as your default viewer with, e.g.:
+
+```sh
+xdg-mime default jtimv.desktop image/png
+xdg-mime default jtimv.desktop image/jpeg
+```
+
+## Usage
+
+```sh
+jtimv                       # all images in the current directory
+jtimv image.png             # that image; album = its directory
+jtimv ~/Pictures             # all images in that directory
+jtimv --accent '#378484' image.png
+jtimv rainbow image.png
+```
+
+- Left/Right or Up/Down: previous/next image; Home/End: first/last.
+- The bottom-right panel has **previous**, **next** and **fullscreen** buttons.
+- Mouse wheel (or `+`/`-`): Viewnior-style zoom around the pointer in 1.1x
+  steps (`0.02`–`20.0`); `0` fits the whole image (with upscaling, like
+  Viewnior's full-fit mode).
+- Left-drag pans while zoomed; middle-drag always pans; `F` toggles fullscreen.
+- Images can be dragged into the viewer from other apps.
+- Right click: classic jtfiles-style menu — **Set as wallpaper**, **Close**.
+- Drop image files from another app (or a folder) to load a new album.
+- Esc or Q: close.
+
+The window opens at 30% of the output's logical size (output scale is taken
+into account). Loading an image uses Viewnior's "smart fit": a large image is
+scaled down to fit, while a small image stays at 100% and is centered instead
+of being blown up. The aspect ratio is always preserved, and re-fitting is
+re-run when the window is resized until you zoom manually. Stepping to another
+image keeps the current window size; only the first image sizes the window.
+
+Image loading and album building mirror Viewnior: a file opens with the other
+images in its directory, a directory argument opens that directory's images,
+and dropped directories expand into their images. Names are sorted with
+filename-style collation (`img2.png` before `img10.png`). Outgoing drag-copy is
+not supported; images can still be dropped into the viewer.
+
+It requests server-side decorations and remains freely resizable; its last
+windowed size is remembered in `$XDG_STATE_HOME/jt/jtimv.conf`. The bottom-right
+panel is drawn flat, without a drop shadow.
+
+## Configuration read at startup
+
+- `/etc/jt/accent.conf` — system accent (also polled live).
+- `/etc/jt/rainbow.conf` — `rainbow=on` enables the 8-second hue cycle.
+- `~/.config/jt/appearance.conf` — `accent_border_animation` controls the
+  accent lap animation on the popup, exactly as in jtfiles/jtlabwc.
+
+`--accent`/`--rainbow` on the command line override the config files.
+
+## Wallpaper note
+
+JTLab paints the desktop itself and has no live wallpaper socket command.
+"Set as wallpaper" copies the image into `~/Wallpapers`, writes JTLab's
+`~/.cache/wallpaper-browser/current.txt` state file, then asks JTLab to quit
+and restarts it so the new image is painted immediately and the wallpaper
+accent is re-derived. If JTLab is not running, the state file is picked up on
+its next start.
