@@ -769,6 +769,14 @@ typedef struct App {
     char current[PATH_MAX];
     cairo_surface_t *img;
 
+    /* Live control socket: JTLab pushes wallpaper accents and rainbow toggles
+     * here, the same line protocol jtfiles and the other JT apps use. */
+    int ctl_fd, ctl_client_fd;
+    dev_t ctl_dev;
+    ino_t ctl_ino;
+    char ctl_buf[256];
+    size_t ctl_len;
+
     volatile sig_atomic_t signal_quit;
 } App;
 
@@ -890,6 +898,19 @@ static int accent_cli(int *argc, char **argv)
     return 1;
 }
 
+/* Apply an accent change from either the config file or the control socket.
+ * An explicit colour must clear rainbow even when it matches the hue that is
+ * currently on screen. */
+static void accent_propagate(App *a, unsigned rgb)
+{
+    if (!rainbow_mode && accent_rgb == rgb) return;
+    accent_set(rgb);
+    if (a) {
+        a->dirty = 1;
+        if (a->menu) a->menu->dirty = 1;
+    }
+}
+
 /* Follow /etc/jt/accent.conf at runtime, exactly like jtfiles does. */
 static void accent_conf_poll(App *a)
 {
@@ -910,13 +931,8 @@ static void accent_conf_poll(App *a)
         while (e > s && (e[-1] == ' ' || e[-1] == '\t' ||
                          e[-1] == '\n' || e[-1] == '\r')) *--e = '\0';
         unsigned rgb;
-        if (accent_parse(s, &rgb)) {
-            accent_set(rgb);
-            if (g_app) {
-                g_app->dirty = 1;
-                if (g_app->menu) g_app->menu->dirty = 1;
-            }
-        }
+        if (accent_parse(s, &rgb))
+            accent_propagate(a, rgb);
     }
     fclose(f);
 }
@@ -3176,6 +3192,181 @@ static int app_draw(App *a)
 }
 
 /* ------------------------------------------------------------------ */
+/*  Live control socket                                                */
+/* ------------------------------------------------------------------ */
+
+static void ctl_path(char *buf, size_t n)
+{
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt || !rt[0]) rt = "/tmp";
+    snprintf(buf, n, "%s/jtimv-ctl.sock", rt);
+}
+
+static void ctl_handle_line(App *a, char *line)
+{
+    while (*line == ' ' || *line == '\t') line++;
+    size_t n = strlen(line);
+    while (n && (line[n - 1] == ' ' || line[n - 1] == '\t' ||
+                 line[n - 1] == '\r' || line[n - 1] == '\n')) line[--n] = '\0';
+    if (!strcmp(line, "quit")) { a->quit = 1; return; }
+    if (!strncmp(line, "rainbow", 7) &&
+        (line[7] == '\0' || line[7] == ' ' || line[7] == '\t')) {
+        const char *arg = line + 7;
+        while (*arg == ' ' || *arg == '\t') arg++;
+        int on;
+        if (!*arg || !strcmp(arg, "toggle"))
+            on = !rainbow_mode;
+        else if (!strcmp(arg, "on"))
+            on = 1;
+        else if (!strcmp(arg, "off"))
+            on = 0;
+        else
+            return;
+        rainbow_set(on, mono_sec());
+        a->dirty = 1;
+        if (a->menu) a->menu->dirty = 1;
+        return;
+    }
+    if (!strncmp(line, "accent", 6) && (line[6] == ' ' || line[6] == '\t')) {
+        const char *arg = line + 6;
+        while (*arg == ' ' || *arg == '\t') arg++;
+        unsigned rgb;
+        if (accent_parse(arg, &rgb)) accent_propagate(a, rgb);
+    }
+}
+
+static void ctl_close_client(App *a)
+{
+    if (a->ctl_client_fd >= 0) {
+        close(a->ctl_client_fd);
+        a->ctl_client_fd = -1;
+    }
+    a->ctl_len = 0;
+}
+
+static void ctl_process(App *a, int flush)
+{
+    size_t start = 0;
+    for (size_t i = 0; i < a->ctl_len; i++) {
+        if (a->ctl_buf[i] == '\n') {
+            a->ctl_buf[i] = '\0';
+            ctl_handle_line(a, a->ctl_buf + start);
+            start = i + 1;
+        }
+    }
+    if (start > 0) {
+        memmove(a->ctl_buf, a->ctl_buf + start, a->ctl_len - start);
+        a->ctl_len -= start;
+    }
+    if (flush && a->ctl_len > 0) {
+        a->ctl_buf[a->ctl_len] = '\0';
+        ctl_handle_line(a, a->ctl_buf);
+        a->ctl_len = 0;
+    }
+}
+
+static void ctl_read_client(App *a)
+{
+    char buf[128];
+    for (int budget = 32; budget > 0; budget--) {
+        ssize_t n = read(a->ctl_client_fd, buf, sizeof buf);
+        if (n > 0) {
+            size_t room = sizeof a->ctl_buf - 1 - a->ctl_len;
+            if ((size_t)n > room) { ctl_close_client(a); return; }
+            memcpy(a->ctl_buf + a->ctl_len, buf, (size_t)n);
+            a->ctl_len += (size_t)n;
+            ctl_process(a, 0);
+            continue;
+        }
+        if (n == 0) { ctl_process(a, 1); ctl_close_client(a); return; }
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            ctl_process(a, 1);
+            ctl_close_client(a);
+        }
+        return;
+    }
+}
+
+static void ctl_accept(App *a)
+{
+    for (int budget = 8; budget > 0; budget--) {
+        int fd = accept4(a->ctl_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (a->ctl_client_fd >= 0) { close(fd); continue; }
+        a->ctl_client_fd = fd;
+        a->ctl_len = 0;
+    }
+}
+
+static int ctl_start(App *a)
+{
+    a->ctl_fd = -1;
+    a->ctl_client_fd = -1;
+    a->ctl_len = 0;
+
+    char path[256];
+    ctl_path(path, sizeof path);
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    if (strlen(path) >= sizeof addr.sun_path) return 0;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return 0;
+    mode_t old = umask(0077);
+    int bound = bind(fd, (struct sockaddr *)&addr, sizeof addr);
+    umask(old);
+    if (bound < 0 && errno == EADDRINUSE) {
+        /* Do not steal a live socket from another jtimv instance. */
+        int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int live = 0;
+        if (probe >= 0) {
+            live = connect(probe, (struct sockaddr *)&addr, sizeof addr) == 0;
+            close(probe);
+        }
+        if (live) { close(fd); return 0; }
+        unlink(path);
+        old = umask(0077);
+        bound = bind(fd, (struct sockaddr *)&addr, sizeof addr);
+        umask(old);
+    }
+    if (bound < 0) {
+        fprintf(stderr, "jtimv: cannot bind %s: %s\n", path, strerror(errno));
+        close(fd);
+        return 0;
+    }
+    if (listen(fd, 4) < 0) { close(fd); unlink(path); return 0; }
+    a->ctl_fd = fd;
+    /* Remember the filesystem inode of the path, not fstat(fd): AF_UNIX
+     * listening sockets report a sockfs inode that never matches stat(path). */
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        a->ctl_dev = st.st_dev;
+        a->ctl_ino = st.st_ino;
+    }
+    return 1;
+}
+
+static void ctl_cleanup(App *a)
+{
+    ctl_close_client(a);
+    if (a->ctl_fd >= 0) {
+        close(a->ctl_fd);
+        a->ctl_fd = -1;
+        char path[256];
+        ctl_path(path, sizeof path);
+        struct stat pst;
+        /* Only remove the path if it still points at the socket we bound. */
+        if (stat(path, &pst) == 0 &&
+            pst.st_dev == a->ctl_dev && pst.st_ino == a->ctl_ino)
+            unlink(path);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /*  Event loop                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -3187,22 +3378,46 @@ static int pump_events(App *a, int timeout_ms)
         if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
         want_write = 1;
     }
-    struct pollfd pfd = {
-        .fd = wl_display_get_fd(a->display),
-        .events = POLLIN | (want_write ? POLLOUT : 0),
-        .revents = 0,
-    };
-    int ret = poll(&pfd, 1, timeout_ms);
+
+    struct pollfd fds[3];
+    int nfds = 0;
+    int wl_idx = nfds;
+    fds[nfds].fd = wl_display_get_fd(a->display);
+    fds[nfds].events = POLLIN | (want_write ? POLLOUT : 0);
+    fds[nfds].revents = 0;
+    nfds++;
+    int ctl_idx = -1, client_idx = -1;
+    if (a->ctl_fd >= 0) {
+        ctl_idx = nfds;
+        fds[nfds].fd = a->ctl_fd;
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        nfds++;
+    }
+    if (a->ctl_client_fd >= 0) {
+        client_idx = nfds;
+        fds[nfds].fd = a->ctl_client_fd;
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        nfds++;
+    }
+
+    int ret = poll(fds, nfds, timeout_ms);
     if (ret < 0) return errno == EINTR ? 0 : -1;
-    if (pfd.revents & POLLOUT) {
+    if (fds[wl_idx].revents & POLLOUT) {
         if (wl_display_flush(a->display) < 0 && errno != EAGAIN &&
             errno != EWOULDBLOCK)
             return -1;
     }
-    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
-    if (pfd.revents & POLLIN) {
+    if (fds[wl_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+    if (fds[wl_idx].revents & POLLIN) {
         if (wl_display_dispatch(a->display) < 0) return -1;
     }
+    if (ctl_idx >= 0 && (fds[ctl_idx].revents & POLLIN))
+        ctl_accept(a);
+    if (client_idx >= 0 &&
+        (fds[client_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+        ctl_read_client(a);
     if (a->menu && a->menu->done) menu_close_tree(a);
     return 0;
 }
@@ -3216,6 +3431,7 @@ static void on_signal(int sig)
 
 static void cleanup(App *a)
 {
+    ctl_cleanup(a);
     menu_close_tree(a);
     menu_retired_cleanup(a);
     if (a->img) cairo_surface_destroy(a->img);
@@ -3272,6 +3488,8 @@ int main(int argc, char **argv)
 {
     App app;
     memset(&app, 0, sizeof app);
+    app.ctl_fd = -1;
+    app.ctl_client_fd = -1;
     app.scale = 1;
     app.zoom = 1.0;
     app.panel_hover = -1;
@@ -3356,6 +3574,9 @@ int main(int argc, char **argv)
         return 1;
     }
     app.dirty = 1;
+    /* JTLab pushes wallpaper accents and rainbow toggles here. A missing or
+     * already-owned socket just means we run without live updates. */
+    ctl_start(&app);
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
