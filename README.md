@@ -49,12 +49,14 @@ re-run when the window is resized or you step to another image, until you zoom
 manually. Stepping keeps the current window size; only the first image sizes
 the window. `0` re-applies full fit after a manual zoom.
 
-Large non-PNG wallpapers are decoded by ffmpeg at only the size the current
-view can show (with a little headroom), instead of decoding the whole image
-and re-encoding it at full resolution. A full-resolution decode then runs in a
-worker thread, so scrolling and zooming never block on decoding. PNGs keep the
-direct Cairo decode, which is faster than an ffmpeg round-trip even for
-wallpaper-sized files.
+Large non-PNG wallpapers are decoded by ffmpeg straight to ARGB pixels at only
+the size the current view can show, then a capped full-resolution decode runs
+in a worker thread. No intermediate PNG is encoded, so 4:4:4 JPEGs open in a
+fraction of the time an ffmpeg-to-PNG pipe took. The full decode stays parked
+until you actually zoom in, so the image does not visibly sharpen on open.
+View-sized surfaces are kept in a small LRU cache, so stepping back through an
+album is immediate, and navigating cancels the previous decode instead of
+letting stale ffmpeg children finish. PNGs keep the direct Cairo decode.
 
 Image loading and album building mirror Viewnior: a file opens with the other
 images in its directory, a directory argument opens that directory's images,
