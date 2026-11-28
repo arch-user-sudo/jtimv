@@ -42,11 +42,19 @@ jtimv rainbow image.png
 - Esc or Q: close.
 
 The window opens at 30% of the output's logical size (output scale is taken
-into account). Loading an image uses Viewnior's "smart fit": a large image is
-scaled down to fit, while a small image stays at 100% and is centered instead
-of being blown up. The aspect ratio is always preserved, and re-fitting is
-re-run when the window is resized until you zoom manually. Stepping to another
-image keeps the current window size; only the first image sizes the window.
+into account). Loading an image uses Viewnior's full-fit mode: every image is
+scaled to fit the window, including small images, which are upscaled instead of
+being left at 100%. The aspect ratio is always preserved, and re-fitting is
+re-run when the window is resized or you step to another image, until you zoom
+manually. Stepping keeps the current window size; only the first image sizes
+the window. `0` re-applies full fit after a manual zoom.
+
+Large non-PNG wallpapers are decoded by ffmpeg at only the size the current
+view can show (with a little headroom), instead of decoding the whole image
+and re-encoding it at full resolution. A full-resolution decode then runs in a
+worker thread, so scrolling and zooming never block on decoding. PNGs keep the
+direct Cairo decode, which is faster than an ffmpeg round-trip even for
+wallpaper-sized files.
 
 Image loading and album building mirror Viewnior: a file opens with the other
 images in its directory, a directory argument opens that directory's images,
