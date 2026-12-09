@@ -77,7 +77,9 @@ typedef struct ImageCacheEnt ImageCacheEnt;
 /*  Look & feel — identical palette to jtfiles                         */
 /* ------------------------------------------------------------------ */
 
-#define FONT_FAMILY "Liberation Sans"
+#define FONT_FAMILY_DEFAULT "Liberation Sans"
+/* Shared interface font, read from /etc/jt/fonts.conf (written by jtsettings). */
+static char g_font_family[128] = FONT_FAMILY_DEFAULT;
 
 #define MIN_W 240.0
 #define MIN_H 180.0
@@ -380,7 +382,7 @@ static PangoFontDescription *font_get(double size, int weight)
     for (int i = 0; i < g_font_count; i++)
         if (g_fonts[i].key == key) return g_fonts[i].fd;
     PangoFontDescription *fd = pango_font_description_new();
-    pango_font_description_set_family(fd, FONT_FAMILY);
+    pango_font_description_set_family(fd, g_font_family);
     pango_font_description_set_style(fd, PANGO_STYLE_NORMAL);
     pango_font_description_set_variant(fd, PANGO_VARIANT_NORMAL);
     pango_font_description_set_stretch(fd, PANGO_STRETCH_NORMAL);
@@ -392,6 +394,59 @@ static PangoFontDescription *font_get(double size, int weight)
         g_font_count++;
     }
     return fd;
+}
+
+static void font_cache_clear(void)
+{
+    for (int i = 0; i < g_font_count; i++)
+        if (g_fonts[i].fd) pango_font_description_free(g_fonts[i].fd);
+    g_font_count = 0;
+}
+
+/* Shared, world-writable interface font written by jtsettings. Accepts
+ * "font=", "font_family=" or a bare family name. Returns 1 when a family was
+ * found and applied. */
+#define FONTS_SYSTEM_CONF "/etc/jt/fonts.conf"
+
+static int fonts_config_load(void)
+{
+    FILE *f = fopen(FONTS_SYSTEM_CONF, "r");
+    if (!f) return 0;
+
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        char *end = s + strlen(s);
+        while (end > s && (end[-1] == '\n' || end[-1] == '\r' ||
+                           end[-1] == ' ' || end[-1] == '\t'))
+            *--end = '\0';
+        if (!*s || *s == '#') continue;
+
+        char *eq = strchr(s, '=');
+        char *key = "";
+        char *value = s;
+        if (eq) {
+            *eq = '\0';
+            key = s;
+            value = eq + 1;
+            char *key_end = key + strlen(key);
+            while (key_end > key && (key_end[-1] == ' ' ||
+                                     key_end[-1] == '\t'))
+                *--key_end = '\0';
+            while (*value == ' ' || *value == '\t') value++;
+        }
+        if (!*value) continue;
+        if (!*key || !strcasecmp(key, "font") ||
+            !strcasecmp(key, "font_family")) {
+            snprintf(g_font_family, sizeof g_font_family, "%s", value);
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
 }
 
 static PangoLayout *layout_make(cairo_t *cr, const char *text,
@@ -3769,6 +3824,17 @@ static void ctl_handle_line(App *a, char *line)
     while (n && (line[n - 1] == ' ' || line[n - 1] == '\t' ||
                  line[n - 1] == '\r' || line[n - 1] == '\n')) line[--n] = '\0';
     if (!strcmp(line, "quit")) { a->quit = 1; return; }
+    if (!strcmp(line, "fonts")) {
+        char old[sizeof g_font_family];
+        snprintf(old, sizeof old, "%s", g_font_family);
+        fonts_config_load();
+        if (strcmp(old, g_font_family)) {
+            font_cache_clear();
+            a->dirty = 1;
+            if (a->menu) a->menu->dirty = 1;
+        }
+        return;
+    }
     if (!strncmp(line, "rainbow", 7) &&
         (line[7] == '\0' || line[7] == ' ' || line[7] == '\t')) {
         const char *arg = line + 7;
@@ -4093,6 +4159,8 @@ int main(int argc, char **argv)
 
     state_load(&app);
     appearance_config_load(&app);
+
+    (void)fonts_config_load();
 
     char cwd[PATH_MAX];
     if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "%s", "/");

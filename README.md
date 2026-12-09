@@ -72,6 +72,8 @@ panel is drawn flat, without a drop shadow.
 
 - `/etc/jt/accent.conf` — system accent (also polled live).
 - `/etc/jt/rainbow.conf` — `rainbow=on` enables the 8-second hue cycle.
+- `/etc/jt/fonts.conf` — shared interface font (`font=Family`), also reloaded
+  live through the control socket when jtsettings changes it.
 - `~/.config/jt/appearance.conf` — `accent_border_animation` controls the
   accent lap animation on the popup, exactly as in jtfiles/jtlabwc.
 
