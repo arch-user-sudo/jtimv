@@ -77,7 +77,7 @@ typedef struct ImageCacheEnt ImageCacheEnt;
 /*  Look & feel — identical palette to jtfiles                         */
 /* ------------------------------------------------------------------ */
 
-#define FONT_FAMILY_DEFAULT "Liberation Sans"
+#define FONT_FAMILY_DEFAULT "Monospace"
 /* Shared interface font, read from /etc/jt/fonts.conf (written by jtsettings). */
 static char g_font_family[128] = FONT_FAMILY_DEFAULT;
 
