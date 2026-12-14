@@ -297,30 +297,155 @@ static int accent_tick(double t)
     return 1;
 }
 
+/* ---- dithered gradients ---------------------------------------------- */
+
+/* The window background gradient (C_BG_TOP #070708 -> C_BG #030303) spans
+ * only 4-5 distinct 8-bit values per channel over the full window height,
+ * and wl_shm buffers are 8-bit, so a plain Cairo gradient quantizes into
+ * ~150px-tall horizontal bands with hard edges between them (the accent
+ * glow bands into concentric rings the same way). Extra Cairo colour stops
+ * cannot fix this: the destination is still 8-bit.
+ *
+ * Ordered (Bayer) dithering can: add a <1 LSB threshold that varies per
+ * pixel before quantizing, and neighbouring pixels split between the two
+ * adjacent values in proportion to the ideal (sub-LSB) colour. The eye
+ * averages the +-1 LSB grain back to the intended colour, so the ramp
+ * reads as smooth instead of striped. The threshold is shared by all
+ * channels of a pixel, so the grain is neutral rather than coloured. */
+static const unsigned char bayer8[64] = {
+     0, 32,  8, 40,  2, 34, 10, 42,
+    48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44,  4, 36, 14, 46,  6, 38,
+    60, 28, 52, 20, 62, 30, 54, 22,
+     3, 35, 11, 43,  1, 33,  9, 41,
+    51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47,  7, 39, 13, 45,  5, 37,
+    63, 31, 55, 23, 61, 29, 53, 21
+};
+
+/* Fill an opaque ARGB32 surface (in device pixels) with a vertical,
+ * dithered gradient from top to bottom, with an optional mid stop at
+ * t=0.55 (pass 0xFFFFFFFF for a plain two-stop ramp). Written straight
+ * into the pixel data: a gradient row depends only on its threshold
+ * pattern, so each row is just 8 precomputed pixels repeated across. */
+static void bg_gradient_fill(cairo_surface_t *surf, int w, int h,
+                             unsigned top, unsigned mid, unsigned bottom)
+{
+    if (!surf || w <= 0 || h <= 0) return;
+    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) return;
+    cairo_surface_flush(surf);
+    unsigned char *data = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+    if (!data || stride < w * 4) return;
+
+    int tr = (int)((top >> 16) & 0xFF), tg = (int)((top >> 8) & 0xFF);
+    int tb = (int)(top & 0xFF);
+    int mr = 0, mg = 0, mb = 0;
+    int has_mid = mid != 0xFFFFFFFFu;
+    if (has_mid) {
+        mr = (int)((mid >> 16) & 0xFF); mg = (int)((mid >> 8) & 0xFF);
+        mb = (int)(mid & 0xFF);
+    }
+    int br = (int)((bottom >> 16) & 0xFF), bgc = (int)((bottom >> 8) & 0xFF);
+    int bb = (int)(bottom & 0xFF);
+
+    for (int y = 0; y < h; y++) {
+        double t = ((double)y + 0.5) / (double)h;
+        int sr, sg, sb, er, eg, eb;
+        double u;
+        if (has_mid && t < 0.55) {
+            sr = tr; sg = tg; sb = tb; er = mr; eg = mg; eb = mb;
+            u = t / 0.55;
+        } else if (has_mid) {
+            sr = mr; sg = mg; sb = mb; er = br; eg = bgc; eb = bb;
+            u = (t - 0.55) / 0.45;
+        } else {
+            sr = tr; sg = tg; sb = tb; er = br; eg = bgc; eb = bb;
+            u = t;
+        }
+        /* Ideal colour for this row, scaled by 64 (the Bayer range). */
+        int r64 = (int)lround((sr + (er - sr) * u) * 64.0);
+        int g64 = (int)lround((sg + (eg - sg) * u) * 64.0);
+        int b64 = (int)lround((sb + (eb - sb) * u) * 64.0);
+        const unsigned char *brow = &bayer8[(y & 7) << 3];
+        uint32_t px[8];
+        for (int i = 0; i < 8; i++) {
+            int thr = brow[i];
+            uint32_t r = (uint32_t)((r64 + thr) >> 6);
+            uint32_t g = (uint32_t)((g64 + thr) >> 6);
+            uint32_t b = (uint32_t)((b64 + thr) >> 6);
+            px[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+        uint32_t *row = (uint32_t *)(data + (size_t)y * (size_t)stride);
+        for (int x = 0; x < w; x++)
+            row[x] = px[x & 7];
+    }
+    cairo_surface_mark_dirty(surf);
+}
+
 /* ---- jtsettings-style soft background glows ------------------------ */
 
 #define JT_GLOW_SIZE 256
 static cairo_surface_t *g_ambient_glow;
 static unsigned g_glow_accent;
 
+/* Radial glow rendered pixel-by-pixel with the same Bayer dithering as
+ * bg_gradient_fill(): its peak alpha is only a few 8-bit steps spread over
+ * hundreds of pixels, so a plain Cairo radial gradient rings into visible
+ * concentric bands when painted over the (near-black) background. The
+ * falloff reproduces the old Cairo radial pattern: flat a0 inside the
+ * inner radius, then piecewise-linear to amid (at t=0.55, if given) and
+ * to 0 at the outer radius. */
 static cairo_surface_t *glow_make(int size, double inner_ratio,
                                   unsigned rgb, double a0, double amid)
 {
     cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
                                                     size, size);
-    cairo_t *cr = cairo_create(s);
+    if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) return s;
+    cairo_surface_flush(s);
+    unsigned char *data = cairo_image_surface_get_data(s);
+    int stride = cairo_image_surface_get_stride(s);
+    if (!data || stride < size * 4) return s;
+
     double c = size / 2.0;
-    cairo_pattern_t *p = cairo_pattern_create_radial(
-        c, c, c * inner_ratio, c, c, c);
-    cairo_pattern_add_color_stop_rgba(p, 0.0, R_(rgb), G_(rgb), B_(rgb), a0);
-    if (amid >= 0.0)
-        cairo_pattern_add_color_stop_rgba(p, 0.55, R_(rgb), G_(rgb), B_(rgb),
-                                          amid);
-    cairo_pattern_add_color_stop_rgba(p, 1.0, R_(rgb), G_(rgb), B_(rgb), 0.0);
-    cairo_set_source(cr, p);
-    cairo_paint(cr);
-    cairo_pattern_destroy(p);
-    cairo_destroy(cr);
+    double r0 = c * inner_ratio, r1 = c;
+    int sr = (int)((rgb >> 16) & 0xFF), sg = (int)((rgb >> 8) & 0xFF);
+    int sb = (int)(rgb & 0xFF);
+
+    for (int y = 0; y < size; y++) {
+        double dy = (y + 0.5) - c;
+        const unsigned char *brow = &bayer8[(y & 7) << 3];
+        uint32_t *row = (uint32_t *)(data + (size_t)y * (size_t)stride);
+        for (int x = 0; x < size; x++) {
+            double dx = (x + 0.5) - c;
+            double t = (hypot(dx, dy) - r0) / (r1 - r0);
+            if (t < 0.0) t = 0.0;
+            else if (t > 1.0) t = 1.0;
+            double a;
+            if (amid >= 0.0)
+                a = t < 0.55 ? a0 + (amid - a0) * (t / 0.55)
+                             : amid * (1.0 - (t - 0.55) / 0.45);
+            else
+                a = a0 * (1.0 - t);
+            if (a <= 0.0) {
+                row[x] = 0;
+                continue;
+            }
+            /* <1 LSB Bayer threshold, shared by alpha and colour so the
+             * premultiplied result stays valid (channel <= alpha). */
+            double thr = brow[x & 7] / 64.0;
+            uint32_t qa = (uint32_t)(a * 255.0 + thr);
+            uint32_t qr = (uint32_t)(sr * a + thr);
+            uint32_t qg = (uint32_t)(sg * a + thr);
+            uint32_t qb = (uint32_t)(sb * a + thr);
+            if (qa > 255u) qa = 255u;
+            if (qr > qa) qr = qa;
+            if (qg > qa) qg = qa;
+            if (qb > qa) qb = qa;
+            row[x] = (qa << 24) | (qr << 16) | (qg << 8) | qb;
+        }
+    }
+    cairo_surface_mark_dirty(s);
     return s;
 }
 
@@ -3743,18 +3868,14 @@ static int app_draw(App *a)
         cairo_surface_destroy(surf);
         return 0;
     }
+    /* Opaque window gradient, written straight into the buffer with Bayer
+     * dithering (see bg_gradient_fill): its 4-5 levels over the window
+     * height would otherwise band into hard stripes. It doubles as the
+     * clear, so no separate SOURCE fill is needed. */
+    bg_gradient_fill(surf, w, h, C_BG_TOP, 0xFFFFFFFFu, C_BG);
     cairo_t *cr = cairo_create(surf);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, a->scale, a->scale);
-
-    /* Same opaque window gradient as jtfiles. */
-    cairo_pattern_t *bg = cairo_pattern_create_linear(0, 0, 0, a->WIN_H);
-    cairo_pattern_add_color_stop_rgba(bg, 0, R_(C_BG_TOP), G_(C_BG_TOP),
-                                      B_(C_BG_TOP), 1);
-    cairo_pattern_add_color_stop_rgba(bg, 1, R_(C_BG), G_(C_BG), B_(C_BG), 1);
-    cairo_set_source(cr, bg);
-    cairo_paint(cr);
-    cairo_pattern_destroy(bg);
 
     glow_ensure();
     glow_paint(cr, g_ambient_glow, a->WIN_W * 0.5, a->WIN_H * 0.5,
