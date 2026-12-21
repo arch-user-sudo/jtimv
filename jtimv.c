@@ -67,6 +67,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -671,12 +672,38 @@ static double text_draw(cairo_t *cr, const char *text, double size, int weight,
 
 #define MAX_IMAGES 4096
 
-struct png_mem { const unsigned char *data; size_t len, pos; };
+/* A worker decode is cancelled either by hard shutdown or by navigating to a
+ * newer image.  The generation check means stale ffmpeg children are killed
+ * instead of continuing to burn CPU while the user steps through an album. */
+typedef struct {
+    atomic_int *stop;
+    const atomic_uint *req;
+    unsigned gen;
+} DecodeCancel;
+
+static int decode_cancelled(const DecodeCancel *c)
+{
+    if (!c) return 0;
+    if (c->stop && atomic_load_explicit(c->stop, memory_order_relaxed)) return 1;
+    if (c->req &&
+        atomic_load_explicit(c->req, memory_order_relaxed) != c->gen) return 1;
+    return 0;
+}
+
+struct png_mem {
+    const unsigned char *data;
+    size_t len, pos;
+    const DecodeCancel *cancel;
+};
 
 static cairo_status_t png_mem_read(void *closure, unsigned char *data,
                                    unsigned int length)
 {
     struct png_mem *m = closure;
+    /* Cairo decodes a PNG in one go, so this callback is the only place the
+     * decode can notice that it was cancelled (window closing, image
+     * changed); returning an error aborts it cleanly. */
+    if (m->cancel && decode_cancelled(m->cancel)) return CAIRO_STATUS_READ_ERROR;
     if (m->pos + length > m->len) return CAIRO_STATUS_READ_ERROR;
     memcpy(data, m->data + m->pos, length);
     m->pos += length;
@@ -684,12 +711,13 @@ static cairo_status_t png_mem_read(void *closure, unsigned char *data,
 }
 
 static cairo_surface_t *png_surface_from_mem(const unsigned char *buf,
-                                              size_t len)
+                                              size_t len,
+                                              const DecodeCancel *cancel)
 {
     static const unsigned char sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n',
                                           0x1a, '\n' };
     if (len < sizeof sig || memcmp(buf, sig, sizeof sig)) return NULL;
-    struct png_mem m = { buf, len, 0 };
+    struct png_mem m = { buf, len, 0, cancel };
     cairo_surface_t *sf = cairo_image_surface_create_from_png_stream(
         png_mem_read, &m);
     if (sf && cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) {
@@ -704,7 +732,8 @@ static cairo_surface_t *png_surface_from_mem(const unsigned char *buf,
  * chunks on output, and a second colour conversion would shift skin tones.
  * Read the file ourselves so Cairo sees exactly the bytes the encoder wrote.
  * Returns NULL for non-PNGs so the caller can fall back to ffmpeg. */
-static cairo_surface_t *png_file_surface(const char *path)
+static cairo_surface_t *png_file_surface(const char *path,
+                                          const DecodeCancel *cancel)
 {
     static const unsigned char sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n',
                                           0x1a, '\n' };
@@ -730,6 +759,11 @@ static cairo_surface_t *png_file_surface(const char *path)
     if (!buf) { close(fd); return NULL; }
     size_t pos = 0;
     while (pos < len) {
+        if (cancel && decode_cancelled(cancel)) {
+            close(fd);
+            free(buf);
+            return NULL;
+        }
         ssize_t n = pread(fd, buf + pos, len - pos, (off_t)pos);
         if (n > 0) { pos += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
@@ -738,7 +772,7 @@ static cairo_surface_t *png_file_surface(const char *path)
     close(fd);
     if (pos != len) { free(buf); return NULL; }
 
-    cairo_surface_t *sf = png_surface_from_mem(buf, len);
+    cairo_surface_t *sf = png_surface_from_mem(buf, len, cancel);
     free(buf);
     return sf;
 }
@@ -756,6 +790,8 @@ static int file_is_png(const char *path)
 }
 
 static int image_probe_size(const char *path, int *w, int *h);
+static int image_probe_size_ex(const char *path, int *w, int *h,
+                               const DecodeCancel *cancel);
 
 /* Preserve aspect ratio while staying inside a pixel budget.  Used both for
  * the first view-sized decode and for the capped full-resolution decode. */
@@ -783,24 +819,6 @@ static uint32_t argb_to_cairo(const unsigned char *p)
            (((uint32_t)r * a / 255u) << 16) |
            (((uint32_t)g * a / 255u) << 8) |
            ((uint32_t)b * a / 255u);
-}
-
-/* A worker decode is cancelled either by hard shutdown or by navigating to a
- * newer image.  The generation check means stale ffmpeg children are killed
- * instead of continuing to burn CPU while the user steps through an album. */
-typedef struct {
-    atomic_int *stop;
-    const atomic_uint *req;
-    unsigned gen;
-} DecodeCancel;
-
-static int decode_cancelled(const DecodeCancel *c)
-{
-    if (!c) return 0;
-    if (c->stop && atomic_load_explicit(c->stop, memory_order_relaxed)) return 1;
-    if (c->req &&
-        atomic_load_explicit(c->req, memory_order_relaxed) != c->gen) return 1;
-    return 0;
 }
 
 /* Decode one ffmpeg frame straight into ARGB32 pixels.  The old PNG pipe was
@@ -933,12 +951,12 @@ static cairo_surface_t *image_load_ex(const char *path,
                                       const DecodeCancel *cancel)
 {
     if (decode_cancelled(cancel)) return NULL;
-    cairo_surface_t *direct = png_file_surface(path);
+    cairo_surface_t *direct = png_file_surface(path, cancel);
     if (direct) return direct;
     if (decode_cancelled(cancel)) return NULL;
 
     int w = 0, h = 0;
-    if (image_probe_size(path, &w, &h) < 0) return NULL;
+    if (image_probe_size_ex(path, &w, &h, cancel) < 0) return NULL;
     return image_decode_within(path, w, h,
                                DECODE_MAX_DIM, DECODE_MAX_DIM, cancel);
 }
@@ -958,9 +976,37 @@ static cairo_surface_t *image_load_scaled(const char *path, int max_w, int max_h
     return image_decode_within(path, w, h, max_w, max_h, NULL);
 }
 
+/* The decode half of image_open_for_view(), run by the worker thread so
+ * opening a big image never blocks the UI.  It makes the same choices as the
+ * direct path: PNGs decode through Cairo untouched, other formats are scaled
+ * by ffmpeg when the view does not need full resolution. */
+static cairo_surface_t *image_open_decode(const char *path,
+                                          int nat_w, int nat_h,
+                                          int max_w, int max_h,
+                                          const DecodeCancel *cancel,
+                                          int *full)
+{
+    if (decode_cancelled(cancel)) return NULL;
+    *full = 1;
+    if (file_is_png(path)) {
+        cairo_surface_t *sf = png_file_surface(path, cancel);
+        if (!sf) sf = image_load_ex(path, cancel); /* e.g. over the size cap */
+        return sf;
+    }
+    if (nat_w > 0 && nat_h > 0 && (max_w < nat_w || max_h < nat_h)) {
+        cairo_surface_t *sf = image_decode_within(path, nat_w, nat_h,
+                                                 max_w, max_h, cancel);
+        if (sf) { *full = 0; return sf; }
+        if (decode_cancelled(cancel)) return NULL;
+    }
+    return image_load_ex(path, cancel);
+}
+
 /* Get the stored dimensions without decoding.  PNG has IHDR at a fixed
- * offset; everything else goes through ffprobe (shipped with ffmpeg). */
-static int image_probe_size(const char *path, int *w, int *h)
+ * offset; everything else goes through ffprobe (shipped with ffmpeg).
+ * cancel (worker decodes only) aborts the ffprobe child. */
+static int image_probe_size_ex(const char *path, int *w, int *h,
+                               const DecodeCancel *cancel)
 {
     if (file_is_png(path)) {
         int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1008,15 +1054,25 @@ static int image_probe_size(const char *path, int *w, int *h)
     close(p[1]);
     char buf[128];
     size_t len = 0;
+    int cancelled = 0;
     for (;;) {
+        if (cancel && decode_cancelled(cancel)) { cancelled = 1; break; }
+        if (cancel) {
+            struct pollfd pfd = { .fd = p[0], .events = POLLIN, .revents = 0 };
+            int ready = poll(&pfd, 1, 50);
+            if (ready < 0) { if (errno == EINTR) continue; break; }
+            if (ready == 0) continue;
+        }
         ssize_t n = read(p[0], buf + len, sizeof buf - 1 - len);
         if (n > 0) { len += (size_t)n; if (len >= sizeof buf - 1) break; continue; }
         if (n < 0 && errno == EINTR) continue;
         break;
     }
     close(p[0]);
+    if (cancelled) kill(pid, SIGKILL);
     int status = 0;
     waitpid(pid, &status, 0);
+    if (cancelled) return -1;
     buf[len] = '\0';
     int pw = 0, ph = 0;
     if (sscanf(buf, "%dx%d", &pw, &ph) == 2 && pw > 0 && ph > 0 &&
@@ -1026,6 +1082,11 @@ static int image_probe_size(const char *path, int *w, int *h)
         return 0;
     }
     return -1;
+}
+
+static int image_probe_size(const char *path, int *w, int *h)
+{
+    return image_probe_size_ex(path, w, h, NULL);
 }
 
 static int is_image_file(const char *name)
@@ -1275,6 +1336,17 @@ struct App {
     cairo_surface_t *img_async_surface;
     int img_async_pending, img_async_quit;
     atomic_int img_async_cancel;        /* set on shutdown to stop a decode */
+    /* The worker handles two job kinds: the view-sized decode of a newly
+     * selected image (so opening never blocks the UI) and the capped
+     * full-resolution decode.  A completed surface is handed over together
+     * with the job's dimensions. */
+    int img_async_kind;                 /* pending job: 0 full, 1 open */
+    int img_async_nat_w, img_async_nat_h;   /* open: probed size */
+    int img_async_max_w, img_async_max_h;   /* open: view-sized target */
+    int img_async_surface_kind;
+    int img_async_surface_nat_w, img_async_surface_nat_h;
+    int img_async_surface_full;
+    int img_async_wake_fd;              /* eventfd: worker wakes the main loop */
 
     /* Live control socket: JTLab pushes wallpaper accents and rainbow toggles
      * here, the same line protocol jtfiles and the other JT apps use. */
@@ -1418,14 +1490,57 @@ static void image_cache_put(App *a, const char *path, cairo_surface_t *sf,
     e->lru = ++a->img_cache_clock;
 }
 
+/* Drop a queued or already delivered async decode: a newer image supersedes
+ * it.  The generation bump also aborts a decode that is still running. */
+static void image_discard_async(App *a)
+{
+    if (!a->img_async_started) return;
+    pthread_mutex_lock(&a->img_async_lock);
+    atomic_fetch_add_explicit(&a->img_async_req, 1, memory_order_relaxed);
+    if (a->img_async_surface) {
+        cairo_surface_destroy(a->img_async_surface);
+        a->img_async_surface = NULL;
+    }
+    pthread_mutex_unlock(&a->img_async_lock);
+}
+
+/* Queue the view-sized decode of a newly selected image.  The window keeps
+ * showing the previous image until the worker hands the new one over, so the
+ * main loop stays responsive (and closable) however long the decode takes. */
+static int image_request_open(App *a, const char *path, int nat_w, int nat_h,
+                              int max_w, int max_h)
+{
+    if (!a->img_async_started) return 0;
+    pthread_mutex_lock(&a->img_async_lock);
+    if (a->img_async_surface) {
+        cairo_surface_destroy(a->img_async_surface);
+        a->img_async_surface = NULL;
+    }
+    atomic_fetch_add_explicit(&a->img_async_req, 1, memory_order_relaxed);
+    snprintf(a->img_async_path, sizeof a->img_async_path, "%s", path);
+    a->img_async_kind = 1;
+    a->img_async_nat_w = nat_w;
+    a->img_async_nat_h = nat_h;
+    a->img_async_max_w = max_w;
+    a->img_async_max_h = max_h;
+    a->img_async_pending = 1;
+    pthread_cond_signal(&a->img_async_cond);
+    pthread_mutex_unlock(&a->img_async_lock);
+    return 1;
+}
+
 /* Open an image at the size the current view can use.  PNGs stay on the
  * direct Cairo path; other formats are scaled by ffmpeg before Cairo sees
  * them.  Recently used surfaces come from the cache, so spamming back and
- * forth through an album stays instant. */
-static cairo_surface_t *image_open_for_view(App *a, const char *path)
+ * forth through an album stays instant.  Returns 0 when nothing could be
+ * loaded, 1 when a->img is ready, and 2 when the decode was handed to the
+ * worker thread (adopted later by image_apply_async()). */
+static int image_open_for_view(App *a, const char *path)
 {
     int nat_w = 0, nat_h = 0, full = 1, tw = 0, th = 0;
     cairo_surface_t *sf = NULL;
+
+    image_discard_async(a);
 
     if (image_probe_size(path, &nat_w, &nat_h) == 0) {
         double fit = 1.0;
@@ -1448,12 +1563,18 @@ static cairo_surface_t *image_open_for_view(App *a, const char *path)
             a->img_native_w = nat_w;
             a->img_native_h = nat_h;
             image_set_surface(a, sf, full);
-            return sf;
+            return 1;
         }
     }
 
+    /* Once the window exists, decode in the worker so a big image does not
+     * freeze the UI.  Before that (startup), the first image must be ready
+     * to size the window, so it is decoded inline. */
+    if (a->surface && image_request_open(a, path, nat_w, nat_h, tw, th))
+        return 2;
+
     if (file_is_png(path)) {
-        sf = png_file_surface(path);
+        sf = png_file_surface(path, NULL);
         if (!sf) sf = image_load(path); /* e.g. a PNG over the direct-path cap */
         full = 1;
     } else if (nat_w > 0 && !full) {
@@ -1462,7 +1583,7 @@ static cairo_surface_t *image_open_for_view(App *a, const char *path)
     } else {
         sf = image_load(path);
     }
-    if (!sf) return NULL;
+    if (!sf) return 0;
 
     if (nat_w <= 0 || nat_h <= 0) {
         nat_w = cairo_image_surface_get_width(sf);
@@ -1483,11 +1604,12 @@ static cairo_surface_t *image_open_for_view(App *a, const char *path)
     a->img_native_w = nat_w;
     a->img_native_h = nat_h;
     image_set_surface(a, sf, full);
-    return sf;
+    return 1;
 }
 
-/* Decode the current image at full resolution in a worker thread.  This is
- * what keeps zooming responsive: the main loop never decodes while zooming. */
+/* Decodes for the main thread in the background: the view-sized open of a
+ * newly selected image, and the capped full-resolution decode.  This is what
+ * keeps zooming and opening responsive. */
 static void *image_async_worker(void *arg)
 {
     App *a = arg;
@@ -1503,11 +1625,18 @@ static void *image_async_worker(void *arg)
         snprintf(path, sizeof path, "%s", a->img_async_path);
         unsigned gen = atomic_load_explicit(&a->img_async_req,
                                             memory_order_relaxed);
+        int kind = a->img_async_kind;
+        int nat_w = a->img_async_nat_w, nat_h = a->img_async_nat_h;
+        int max_w = a->img_async_max_w, max_h = a->img_async_max_h;
         a->img_async_pending = 0;
         pthread_mutex_unlock(&a->img_async_lock);
 
         DecodeCancel cancel = { &a->img_async_cancel, &a->img_async_req, gen };
-        cairo_surface_t *sf = image_load_ex(path, &cancel);
+        int full = 1;
+        cairo_surface_t *sf = kind == 1
+            ? image_open_decode(path, nat_w, nat_h, max_w, max_h,
+                                &cancel, &full)
+            : image_load_ex(path, &cancel);
 
         pthread_mutex_lock(&a->img_async_lock);
         if (sf && gen == atomic_load_explicit(&a->img_async_req,
@@ -1515,6 +1644,17 @@ static void *image_async_worker(void *arg)
             !a->img_async_quit) {
             a->img_async_surface = sf;
             a->img_async_done_gen = gen;
+            a->img_async_surface_kind = kind;
+            a->img_async_surface_nat_w = nat_w;
+            a->img_async_surface_nat_h = nat_h;
+            a->img_async_surface_full = full;
+            /* Wake the poll() in the main loop so the result is adopted at
+             * once instead of on the next unrelated event. */
+            if (a->img_async_wake_fd >= 0) {
+                uint64_t one = 1;
+                ssize_t ignored = write(a->img_async_wake_fd, &one, sizeof one);
+                (void)ignored;
+            }
         } else if (sf) {
             cairo_surface_destroy(sf);
         }
@@ -1535,6 +1675,7 @@ static void image_request_full(App *a, const char *path)
      * aborts its ffmpeg child instead of finishing a stale image. */
     atomic_fetch_add_explicit(&a->img_async_req, 1, memory_order_relaxed);
     snprintf(a->img_async_path, sizeof a->img_async_path, "%s", path);
+    a->img_async_kind = 0;
     a->img_async_pending = 1;
     pthread_cond_signal(&a->img_async_cond);
     pthread_mutex_unlock(&a->img_async_lock);
@@ -1553,22 +1694,67 @@ static int image_needs_full(const App *a)
            need_h > (double)a->img_decoded_h;
 }
 
-/* Called from the render loop: install a completed full decode, if it is
- * still current and the view actually needs it.  No blocking and no decoding
- * on the main thread here. */
+static void view_reset(App *a);
+static void view_fit(App *a, int fitting);
+static void resize_to_image(App *a);
+
+/* Called from the event loop: adopt a completed background decode.  Open
+ * decodes are always adopted; a full decode only when the view needs it.
+ * No blocking and no decoding on the main thread here. */
 static void image_apply_async(App *a)
 {
-    if (!a->img_async_started || !image_needs_full(a)) return;
+    if (!a->img_async_started) return;
     pthread_mutex_lock(&a->img_async_lock);
     cairo_surface_t *sf = NULL;
+    int kind = 0, nat_w = 0, nat_h = 0, full = 1;
     if (a->img_async_surface &&
         a->img_async_done_gen ==
-            atomic_load_explicit(&a->img_async_req, memory_order_relaxed)) {
+            atomic_load_explicit(&a->img_async_req, memory_order_relaxed) &&
+        (a->img_async_surface_kind == 1 || image_needs_full(a))) {
         sf = a->img_async_surface;
         a->img_async_surface = NULL;
+        kind = a->img_async_surface_kind;
+        nat_w = a->img_async_surface_nat_w;
+        nat_h = a->img_async_surface_nat_h;
+        full = a->img_async_surface_full;
     }
     pthread_mutex_unlock(&a->img_async_lock);
     if (!sf) return;
+
+    if (kind == 1) {
+        /* A newly selected image finished decoding: adopt it exactly like
+         * the direct path in image_open_for_view() would have. */
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s", a->img_async_path);
+        int first = !a->img;
+        if (nat_w <= 0 || nat_h <= 0) {
+            nat_w = cairo_image_surface_get_width(sf);
+            nat_h = cairo_image_surface_get_height(sf);
+            full = 1;
+        } else if (!full) {
+            int dw = cairo_image_surface_get_width(sf);
+            int dh = cairo_image_surface_get_height(sf);
+            if (dw > 0 && dh > 0 && (nat_w > nat_h) != (dw > dh)) {
+                int tmp = nat_w;
+                nat_w = nat_h;
+                nat_h = tmp;
+            }
+        }
+        image_cache_put(a, path, sf, nat_w, nat_h, full);
+        a->img_native_w = nat_w;
+        a->img_native_h = nat_h;
+        image_set_surface(a, sf, full);
+        if (!a->img_full) image_request_full(a, path);
+        if (first) {
+            resize_to_image(a);
+            if (a->fullscreen) view_fit(a, a->fitting);
+        } else {
+            view_reset(a);
+        }
+        a->dirty = 1;
+        return;
+    }
+
     /* The full decode is authoritative for dimensions (EXIF rotation). */
     int w = cairo_image_surface_get_width(sf);
     int h = cairo_image_surface_get_height(sf);
@@ -2896,7 +3082,14 @@ static void image_show(App *a, int idx)
      * window size, like Viewnior does when stepping through an album. */
     int first = !a->img;
     snprintf(a->current, sizeof a->current, "%s", a->images[idx]);
-    if (!image_open_for_view(a, a->images[idx])) return;
+    int state = image_open_for_view(a, a->images[idx]);
+    if (state == 0) return;
+    if (state == 2) {
+        /* The worker is decoding it; image_apply_async() finishes the job.
+         * Paint the previous image meanwhile so the window stays alive. */
+        a->dirty = 1;
+        return;
+    }
     if (!a->img_full) image_request_full(a, a->images[idx]);
     /* request_window_size() already re-fits for the first image. Doing a
      * view_reset() here too fitted the old size and then the new one, which
@@ -3999,7 +4192,6 @@ static void image_layer_paint(App *a, cairo_t *cr, int w, int h)
 static int app_draw(App *a)
 {
     if (!a->configured || !a->surface || !a->shm) return 0;
-    image_apply_async(a);
     double wd = a->WIN_W * a->scale, hd = a->WIN_H * a->scale;
     if (!(wd >= 1.0 && hd >= 1.0 && wd <= 16384.0 && hd <= 16384.0)) return 0;
     int w = (int)lround(wd), h = (int)lround(hd);
@@ -4248,14 +4440,14 @@ static int pump_events(App *a, int timeout_ms)
         want_write = 1;
     }
 
-    struct pollfd fds[3];
+    struct pollfd fds[4];
     int nfds = 0;
     int wl_idx = nfds;
     fds[nfds].fd = wl_display_get_fd(a->display);
     fds[nfds].events = POLLIN | (want_write ? POLLOUT : 0);
     fds[nfds].revents = 0;
     nfds++;
-    int ctl_idx = -1, client_idx = -1;
+    int ctl_idx = -1, client_idx = -1, wake_idx = -1;
     if (a->ctl_fd >= 0) {
         ctl_idx = nfds;
         fds[nfds].fd = a->ctl_fd;
@@ -4266,6 +4458,13 @@ static int pump_events(App *a, int timeout_ms)
     if (a->ctl_client_fd >= 0) {
         client_idx = nfds;
         fds[nfds].fd = a->ctl_client_fd;
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        nfds++;
+    }
+    if (a->img_async_wake_fd >= 0) {
+        wake_idx = nfds;
+        fds[nfds].fd = a->img_async_wake_fd;
         fds[nfds].events = POLLIN;
         fds[nfds].revents = 0;
         nfds++;
@@ -4287,6 +4486,12 @@ static int pump_events(App *a, int timeout_ms)
     if (client_idx >= 0 &&
         (fds[client_idx].revents & (POLLIN | POLLHUP | POLLERR)))
         ctl_read_client(a);
+    if (wake_idx >= 0 && (fds[wake_idx].revents & POLLIN)) {
+        uint64_t v;
+        while (read(a->img_async_wake_fd, &v, sizeof v) == (ssize_t)sizeof v)
+            ;
+        a->dirty = 1; /* a background decode finished; adopt it this pass */
+    }
     if (a->menu && a->menu->done) menu_close_tree(a);
     return 0;
 }
@@ -4316,6 +4521,10 @@ static void cleanup(App *a)
         pthread_join(a->img_async_tid, NULL);
         pthread_mutex_destroy(&a->img_async_lock);
         pthread_cond_destroy(&a->img_async_cond);
+    }
+    if (a->img_async_wake_fd >= 0) {
+        close(a->img_async_wake_fd);
+        a->img_async_wake_fd = -1;
     }
     if (a->img_async_surface) cairo_surface_destroy(a->img_async_surface);
     image_cache_clear(a);
@@ -4376,6 +4585,7 @@ int main(int argc, char **argv)
     memset(&app, 0, sizeof app);
     app.ctl_fd = -1;
     app.ctl_client_fd = -1;
+    app.img_async_wake_fd = -1;
     app.scale = 1;
     app.zoom = 1.0;
     app.fitting = UNI_FITTING_FULL;
@@ -4388,6 +4598,9 @@ int main(int argc, char **argv)
     pthread_cond_init(&app.img_async_cond, NULL);
     atomic_init(&app.img_async_cancel, 0);
     atomic_init(&app.img_async_req, 0);
+    /* Lets the worker wake the main poll() when a decode is ready; without
+     * it a result would only be adopted on the next unrelated event. */
+    app.img_async_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     app.img_async_started =
         pthread_create(&app.img_async_tid, NULL, image_async_worker, &app) == 0;
 
@@ -4486,6 +4699,10 @@ int main(int argc, char **argv)
         int timeout_ms = 100;
         if (rainbow_mode || menu_anim_active(&app)) timeout_ms = SEL_LAP_TICK_MS;
         if (pump_events(&app, timeout_ms) < 0) break;
+        /* A close event was handled: leave before painting another frame. */
+        if (app.quit || app.signal_quit || g_signal_quit) break;
+
+        image_apply_async(&app);
 
         int anim = menu_anim_active(&app);
         if (accent_tick(mono_sec()) || anim) {
