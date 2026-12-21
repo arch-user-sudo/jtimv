@@ -2068,22 +2068,6 @@ static int copy_file(const char *src, const char *dst)
     return 0;
 }
 
-static void spawn_detached(char *const argv[])
-{
-    pid_t pid = fork();
-    if (pid != 0) return;
-    setsid();
-    int devnull = open("/dev/null", O_RDWR);
-    if (devnull >= 0) {
-        dup2(devnull, STDIN_FILENO);
-        dup2(devnull, STDOUT_FILENO);
-        dup2(devnull, STDERR_FILENO);
-        if (devnull > STDERR_FILENO) close(devnull);
-    }
-    execvp(argv[0], (char *const *)argv);
-    _exit(127);
-}
-
 static int ctl_send(const char *app, const char *msg)
 {
     const char *rt = getenv("XDG_RUNTIME_DIR");
@@ -2142,10 +2126,6 @@ static void set_wallpaper(const char *path)
         fclose(f);
         rename(tmp, state_file);
     }
-
-    char *notify[] = { (char *)"notify-send", (char *)"Wallpaper Changed",
-                       (char *)saved, NULL };
-    spawn_detached(notify);
 
     /* Push the change into the running bar with the same "wallpaper"
      * command jtlabctl -w sends, so the bar repaints and re-derives its
