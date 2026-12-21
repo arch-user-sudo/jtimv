@@ -439,18 +439,35 @@ static cairo_surface_t *glow_make(int size, double inner_ratio,
     double r0 = c * inner_ratio, r1 = c;
     int sr = (int)((rgb >> 16) & 0xFF), sg = (int)((rgb >> 8) & 0xFF);
     int sb = (int)(rgb & 0xFF);
+    const double span = r1 - r0;
+    const double r1sq = r1 * r1;
+    const int has_amid = amid >= 0.0;
 
     for (int y = 0; y < size; y++) {
         double dy = (y + 0.5) - c;
+        double dy2 = dy * dy;
         const unsigned char *brow = &bayer8[(y & 7) << 3];
+        /* The <1 LSB threshold only depends on x & 7: hoist its division. */
+        double thr8[8];
+        for (int k = 0; k < 8; k++) thr8[k] = brow[k] / 64.0;
         uint32_t *row = (uint32_t *)(data + (size_t)y * (size_t)stride);
         for (int x = 0; x < size; x++) {
             double dx = (x + 0.5) - c;
-            double t = (hypot(dx, dy) - r0) / (r1 - r0);
+            double d2 = dx * dx + dy2;
+            /* Past the outer radius the clamped t is 1, so a <= 0 and the
+             * pixel is fully transparent: skip the sqrt and alpha math for
+             * roughly half of the square. */
+            if (d2 >= r1sq) {
+                row[x] = 0;
+                continue;
+            }
+            /* sqrt(d2) instead of hypot(): same value to within an ulp for
+             * these small coordinates, and far cheaper. */
+            double t = (sqrt(d2) - r0) / span;
             if (t < 0.0) t = 0.0;
             else if (t > 1.0) t = 1.0;
             double a;
-            if (amid >= 0.0)
+            if (has_amid)
                 a = t < 0.55 ? a0 + (amid - a0) * (t / 0.55)
                              : amid * (1.0 - (t - 0.55) / 0.45);
             else
@@ -461,7 +478,7 @@ static cairo_surface_t *glow_make(int size, double inner_ratio,
             }
             /* <1 LSB Bayer threshold, shared by alpha and colour so the
              * premultiplied result stays valid (channel <= alpha). */
-            double thr = brow[x & 7] / 64.0;
+            double thr = thr8[x & 7];
             uint32_t qa = (uint32_t)(a * 255.0 + thr);
             uint32_t qr = (uint32_t)(sr * a + thr);
             uint32_t qg = (uint32_t)(sg * a + thr);
@@ -1231,6 +1248,18 @@ struct App {
     int img_decoded_w, img_decoded_h;   /* pixels currently held in a->img */
     int img_full;                       /* 1 when the surface is full-resolution */
     double img_to_native_x, img_to_native_y; /* decoded surface -> image pixels */
+
+    /* Window-sized rendering of a->img.  Rescaling a wallpaper-sized surface
+     * into the window on every repaint was the most expensive part of a
+     * frame, and most repaints (rainbow accent, menu animation, hover) do not
+     * move the image at all, so the scaled layer is kept until the view
+     * actually changes. */
+    cairo_surface_t *img_layer;
+    int img_layer_w, img_layer_h, img_layer_scale;
+    cairo_surface_t *img_layer_src;
+    double img_layer_zoom, img_layer_ox, img_layer_oy;
+    double img_layer_nat_x, img_layer_nat_y;
+    double img_layer_win_w, img_layer_win_h;
     ImageCacheEnt img_cache[IMG_CACHE_MAX];
     unsigned long img_cache_clock;
 
@@ -1279,6 +1308,12 @@ static void image_set_surface(App *a, cairo_surface_t *sf, int full)
 {
     if (a->img) cairo_surface_destroy(a->img);
     a->img = sf;
+    /* The cached view-sized layer belongs to the old surface. */
+    if (a->img_layer) {
+        cairo_surface_destroy(a->img_layer);
+        a->img_layer = NULL;
+    }
+    a->img_layer_src = NULL;
     a->img_decoded_w = sf ? cairo_image_surface_get_width(sf) : 0;
     a->img_decoded_h = sf ? cairo_image_surface_get_height(sf) : 0;
     a->img_full = sf ? full : 0;
@@ -3880,6 +3915,87 @@ static void panel_paint(App *a, cairo_t *cr)
     cairo_restore(cr);
 }
 
+/* The exact direct draw: a->img at the current zoom/offset, clipped to the
+ * window and the fitted draw rect.  cr is in logical window coordinates. */
+static void image_paint_direct(App *a, cairo_t *cr)
+{
+    double x, y, iw, ih;
+    image_draw_rect(a, &x, &y, &iw, &ih);
+    double z = a->zoom;
+    if (!isfinite(z) || z <= 0.0) z = 1.0;
+
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, 0, a->WIN_W, a->WIN_H);
+    cairo_clip(cr);
+    if (iw > 0.0 && ih > 0.0) {
+        cairo_rectangle(cr, x, y, iw, ih);
+        cairo_clip(cr);
+        cairo_translate(cr, x - a->offset_x, y - a->offset_y);
+        /* The surface can be a view-sized decode; map its pixels back to
+         * native image pixels so it still covers the fitted draw rect. */
+        cairo_scale(cr, z * a->img_to_native_x, z * a->img_to_native_y);
+        cairo_set_source_surface(cr, a->img, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+        cairo_paint(cr);
+    }
+    cairo_restore(cr);
+}
+
+/* Paint a->img into the window through a cached, window-sized layer.  The
+ * layer holds exactly what the direct draw would put on screen, so the
+ * composite is pixel-identical; it is rebuilt only when the image, the view
+ * transform or the window changes.  w/h are the buffer size in device px. */
+static void image_layer_paint(App *a, cairo_t *cr, int w, int h)
+{
+    if (a->img_layer && (a->img_layer_w != w || a->img_layer_h != h)) {
+        cairo_surface_destroy(a->img_layer);
+        a->img_layer = NULL;
+        a->img_layer_src = NULL;
+    }
+    if (!a->img_layer) {
+        a->img_layer = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+        if (cairo_surface_status(a->img_layer) != CAIRO_STATUS_SUCCESS) {
+            cairo_surface_destroy(a->img_layer);
+            a->img_layer = NULL;
+            image_paint_direct(a, cr);
+            return;
+        }
+        a->img_layer_w = w;
+        a->img_layer_h = h;
+    }
+    if (a->img_layer_src != a->img ||
+        a->img_layer_zoom != a->zoom ||
+        a->img_layer_ox != a->offset_x || a->img_layer_oy != a->offset_y ||
+        a->img_layer_nat_x != a->img_to_native_x ||
+        a->img_layer_nat_y != a->img_to_native_y ||
+        a->img_layer_win_w != a->WIN_W || a->img_layer_win_h != a->WIN_H ||
+        a->img_layer_scale != a->scale) {
+        cairo_t *lc = cairo_create(a->img_layer);
+        cairo_set_operator(lc, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(lc);
+        cairo_set_operator(lc, CAIRO_OPERATOR_OVER);
+        cairo_scale(lc, a->scale, a->scale);
+        image_paint_direct(a, lc);
+        cairo_destroy(lc);
+
+        a->img_layer_src = a->img;
+        a->img_layer_zoom = a->zoom;
+        a->img_layer_ox = a->offset_x;
+        a->img_layer_oy = a->offset_y;
+        a->img_layer_nat_x = a->img_to_native_x;
+        a->img_layer_nat_y = a->img_to_native_y;
+        a->img_layer_win_w = a->WIN_W;
+        a->img_layer_win_h = a->WIN_H;
+        a->img_layer_scale = a->scale;
+    }
+
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_set_source_surface(cr, a->img_layer, 0, 0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+}
+
 static int app_draw(App *a)
 {
     if (!a->configured || !a->surface || !a->shm) return 0;
@@ -3908,29 +4024,9 @@ static int app_draw(App *a)
                fmax(a->WIN_W, a->WIN_H) * 0.72);
 
     if (a->img && cairo_image_surface_get_width(a->img) > 0) {
-        /* Viewnior: get_draw_rect() + paint the zoomed pixbuf from offset. */
-        double x, y, w, h;
-        image_draw_rect(a, &x, &y, &w, &h);
-        double z = a->zoom;
-        if (!isfinite(z) || z <= 0.0) z = 1.0;
-
-        /* Draw the image flush, with no outline or shadow around it. */
-        cairo_save(cr);
-        cairo_rectangle(cr, 0, 0, a->WIN_W, a->WIN_H);
-        cairo_clip(cr);
-        if (w > 0.0 && h > 0.0) {
-            cairo_rectangle(cr, x, y, w, h);
-            cairo_clip(cr);
-            cairo_translate(cr, x - a->offset_x, y - a->offset_y);
-            /* The surface can be a view-sized decode; map its pixels back to
-             * native image pixels so it still covers the fitted draw rect. */
-            cairo_scale(cr, z * a->img_to_native_x, z * a->img_to_native_y);
-            cairo_set_source_surface(cr, a->img, 0, 0);
-            cairo_pattern_set_filter(cairo_get_source(cr),
-                                     CAIRO_FILTER_GOOD);
-            cairo_paint(cr);
-        }
-        cairo_restore(cr);
+        /* Viewnior: get_draw_rect() + paint the zoomed pixbuf from offset,
+         * through the cached layer so an unchanged view is just a blit. */
+        image_layer_paint(a, cr, w, h);
     } else {
         text_draw(cr, "Drop an image here", 14, 400, C_DIM, 0.9,
                   a->WIN_W / 2.0, a->WIN_H / 2.0 - 7.0, ALIGN_CENTER, 0.0);
@@ -4223,6 +4319,7 @@ static void cleanup(App *a)
     }
     if (a->img_async_surface) cairo_surface_destroy(a->img_async_surface);
     image_cache_clear(a);
+    if (a->img_layer) cairo_surface_destroy(a->img_layer);
     if (a->img) cairo_surface_destroy(a->img);
     if (a->images) free(a->images);
     for (int i = 0; i < NBUFS; i++) shm_buffer_destroy(&a->bufs[i]);
